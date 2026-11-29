@@ -1,99 +1,88 @@
-// Duel Yard's entry point: owns the canvas, the clock that steps the match at a
-// fixed rate, the choice between practice and versus, and the rematch. The rules
-// live in combat.js, the keys in input.js, the practice brain in ai.js and every
-// pixel in arena.js; this file only wires them together. It also exposes
-// window.FIGHT so the game can be driven headlessly for screenshots.
+// Entry point: the fixed-step loop, the keyboard and brain intents, and the
+// FIGHT hook the screenshots and any automation drive the game through.
 
-import { createMatch, resetRound, stepMatch } from './combat.js';
-import { KeyboardControls, PLAYER_ONE_KEYS, PLAYER_TWO_KEYS } from './input.js';
-import { createPracticeBrain } from './ai.js';
+import { makeMatch, startMatch, stepMatch } from './combat.js';
+import { createKeyboard, P1_KEYS, P2_KEYS } from './input.js';
+import { createBrain, brainStep } from './ai.js';
 import { drawScene } from './arena.js';
 
+const STEP = 1 / 60;
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-const controls = new KeyboardControls(window);
+const keyboard = createKeyboard();
+keyboard.attach();
 
-let mode = null; // null on the start overlay, then 'practice' or 'versus'
-let match = createMatch();
-let practiceBrain = createPracticeBrain();
+let match = makeMatch(2);
+const brain = createBrain();
+let lastPhase = match.phase;
 
-const STEP = 1 / 60;
-let lastTimestamp = null;
-let accumulator = 0;
-let lastPhase = 'intro'; // the phase the last stepped frame ended in
-
-function startMatch(nextMode) {
-  mode = nextMode;
-  match = createMatch();
-  practiceBrain = createPracticeBrain();
-  lastPhase = 'intro';
+function playerIntents(keys) {
+  return {
+    left: keyboard.isHeld(keys.left),
+    right: keyboard.isHeld(keys.right),
+    guard: keyboard.isHeld(keys.guard),
+    jump: keyboard.edge(keys.jump),
+    light: keyboard.edge(keys.light),
+    heavy: keyboard.edge(keys.heavy),
+    dash: keyboard.dashDir(keys.left, keys.right),
+  };
 }
 
-// The intents for one step: player two is the practice brain in practice mode,
-// a second pair of hands on the same keyboard in versus mode.
-function currentIntents(dt) {
-  const one = controls.intentFor(PLAYER_ONE_KEYS);
-  const two = mode === 'practice'
-    ? practiceBrain(match, match.fighters[1], match.fighters[0], dt)
-    : controls.intentFor(PLAYER_TWO_KEYS);
-  return [one, two];
+function buildIntents() {
+  const p1 = playerIntents(P1_KEYS);
+  const p2 = match.mode === 1 ? brainStep(brain, match, 1, STEP, match.hitstop > 0) : playerIntents(P2_KEYS);
+  return [p1, p2];
 }
 
-// Keys that steer the shell around the match rather than a fighter: mode select
-// on the start overlay, rematch and mode switches once a round is over.
-function handleShellKeys() {
-  if (mode === null) {
-    if (controls.wasPressed('Digit1')) startMatch('practice');
-    else if (controls.wasPressed('Digit2')) startMatch('versus');
-    return;
-  }
-  if (match.phase === 'over') {
-    if (controls.wasPressed('Enter') || controls.wasPressed('KeyR')) resetRound(match);
-    else if (controls.wasPressed('Digit1')) startMatch('practice');
-    else if (controls.wasPressed('Digit2')) startMatch('versus');
+/** Menu keys only work on the title screen and the winner banner. */
+function handleMenuKeys() {
+  if (match.phase === 'title') {
+    if (keyboard.edge('Digit1')) startMatch(match, 1);
+    else if (keyboard.edge('Digit2')) startMatch(match, 2);
+  } else if (match.phase === 'over') {
+    if (keyboard.edge('Enter') || keyboard.edge('KeyR')) startMatch(match, match.mode);
   }
 }
 
-function frame(timestamp) {
-  requestAnimationFrame(frame);
-  if (lastTimestamp === null) lastTimestamp = timestamp;
-  let elapsed = (timestamp - lastTimestamp) / 1000;
-  lastTimestamp = timestamp;
-  if (elapsed > 0.25) elapsed = 0.25; // a stalled tab must not fast-forward the duel
-
-  handleShellKeys();
-  if (mode !== null) {
-    accumulator += elapsed;
-    while (accumulator >= STEP) {
-      stepMatch(match, currentIntents(STEP), STEP);
-      accumulator -= STEP;
-    }
-    // A round that just ended clears any buffered menu keys: a 1, 2, Enter or R
-    // tapped mid-fight must not fire on the result banner the moment it appears.
-    if (match.phase === 'over' && lastPhase !== 'over') controls.clearPresses();
+let last = performance.now();
+let acc = 0;
+function frame(now) {
+  const elapsed = Math.min((now - last) / 1000, 0.25);
+  last = now;
+  acc += elapsed;
+  while (acc >= STEP) {
+    handleMenuKeys();
+    stepMatch(match, buildIntents(), STEP);
+    if (match.phase === 'over' && lastPhase !== 'over') keyboard.clearMenu();
     lastPhase = match.phase;
+    acc -= STEP;
   }
-  controls.consumePresses();
-  drawScene(ctx, match, { mode });
+  drawScene(ctx, match, now / 1000, elapsed);
+  requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 
-// The screenshot hooks: start a match of either kind, and read the state back.
 window.FIGHT = {
-  ready: true,
-  startMatch,
+  ready() {
+    return match.phase !== 'title';
+  },
+  startMatch(mode) {
+    startMatch(match, mode === 1 ? 1 : 2);
+  },
   state() {
     return {
-      mode,
+      mode: match.mode,
       phase: match.phase,
-      timer: Math.round(match.timer * 10) / 10,
-      winner: match.winner ? match.winner.name : null,
+      timer: match.clock,
+      winner: match.winner,
       winReason: match.winReason,
       fighters: match.fighters.map((f) => ({
-        name: f.name,
+        name: f.entry.name,
+        x: f.x,
+        y: f.y,
         health: f.health,
         state: f.state,
-        x: Math.round(f.x),
+        facing: f.facing,
         wins: f.wins,
       })),
     };
