@@ -1,382 +1,358 @@
-// The match itself: the clock, the two fighters, and every rule for moving, striking,
-// blocking and winning. Pure logic with no DOM and no drawing (arena.js draws what this
-// module decides), so a headless test can step a whole match and check the outcomes.
+// The match: moves, the clock, strike resolution and winning.
+// A match steps at a fixed rate; each step takes one intent per fighter.
+// Intents carry held keys (left, right, guard) and one-shot edges
+// (jump, light, heavy, dash), where dash is -1, 0 or 1.
 
-import { createFighter, fighterBodyBox, fighterCanAct, fighterIsBlocking, ROSTER } from './fighter.js';
+import {
+  BODY_HALF,
+  BODY_HEIGHT,
+  GRAVITY,
+  GROUND_Y,
+  FENCE_LEFT,
+  FENCE_RIGHT,
+  WALK_SPEED,
+  JUMP_SPEED,
+  DASH_SPEED,
+  DASH_SECONDS,
+  MAX_HEALTH,
+  ROSTER,
+  makeFighter,
+  bodyBox,
+  isAirborne,
+  canAct,
+} from './fighter.js';
 
-// The yard the duel happens in. Fighters keep their feet on GROUND_Y and their bodies
-// between the two fences.
-export const ARENA = {
-  width: 960,
-  height: 540,
-  groundY: 472,
-  fenceLeft: 46,
-  fenceRight: 914,
-};
+export const ROUND_SECONDS = 60;
+export const INTRO_SECONDS = 1.6;
 
-const GRAVITY = 2400; // px per second squared
-const WALK_SPEED = 235; // px per second
-const JUMP_VELOCITY = 860; // px per second, upward
-const DASH_SPEED = 640; // px per second during a dash
-const DASH_SECONDS = 0.16; // a dash is a short committed burst, not a faster walk
-const BODY_PUSH = 2 * 21; // fighters may not overlap: two half-widths
-
-// The move list. The two strikes are the whole game in miniature: the snap punch is
-// short, fast and safe; the haymaker reaches much further and hits twice as hard but
-// leaves the striker open for a long recovery. Blocking turns a strike into chip damage.
-// Either strike can be thrown in the air with the same startup, reach and damage, so a
-// jump-in is a real approach: it closes distance and threatens, and it can be guarded
-// like any other strike.
+/** The two moves. Times are seconds; ranges and speeds are pixels. */
 export const MOVES = {
   light: {
-    id: 'light',
     label: 'Snap Punch',
-    startup: 0.1, // seconds before the strike can land
-    active: 0.09, // seconds the strike can land in
-    recovery: 0.16, // seconds the striker is stuck afterwards
-    range: 66, // px the fist reaches past the striker's body edge
+    startup: 0.1,
+    active: 0.09,
+    recovery: 0.16,
+    range: 66,
     damage: 5,
-    chipDamage: 1,
-    knockback: 130,
+    chip: 1,
+    push: 130,
     hitstun: 0.19,
     blockstun: 0.11,
-    hitstop: 0.045, // the frozen beat when a strike connects
+    hitstop: 0.045,
+    launch: 0,
   },
   heavy: {
-    id: 'heavy',
     label: 'Haymaker',
     startup: 0.25,
     active: 0.11,
     recovery: 0.34,
     range: 92,
     damage: 11,
-    chipDamage: 2,
-    knockback: 320,
+    chip: 2,
+    push: 320,
     hitstun: 0.3,
     blockstun: 0.18,
     hitstop: 0.08,
+    launch: 180,
   },
 };
 
-export const ROUND_SECONDS = 60;
-const INTRO_SECONDS = 1.6;
-
-// A fresh match: two fighters at their marks, the clock full, phase 'intro' counting
-// down to the fight. phase is one of: intro, fight, over. When phase is 'over', winner
-// is the winning fighter (or null for a draw) and winReason is 'KO' or 'TIME'.
-export function createMatch() {
-  const left = createFighter(ROSTER[0], 300, 1);
-  const right = createFighter(ROSTER[1], 660, -1);
-  left.y = ARENA.groundY;
-  right.y = ARENA.groundY;
+/** A fresh match on the title screen. */
+export function makeMatch(mode) {
   return {
-    fighters: [left, right],
-    phase: 'intro',
-    phaseTime: 0,
-    timer: ROUND_SECONDS,
+    mode,
+    phase: 'title',
+    intro: INTRO_SECONDS,
+    clock: ROUND_SECONDS,
     hitstop: 0,
-    sparks: [], // hit sparks for arena.js to draw: {x, y, age, life, blocked}
     winner: null,
     winReason: null,
+    sparks: [],
+    fighters: [makeFighter(ROSTER[0], 300, 1), makeFighter(ROSTER[1], 660, -1)],
   };
 }
 
-// Restart the round with the same two duelists (rematch): health, places and clock reset,
-// the win tally each fighter carries stays.
-export function resetRound(match) {
-  const wins = match.fighters.map((f) => f.wins);
-  const fresh = createMatch();
-  match.fighters = fresh.fighters;
-  match.fighters.forEach((f, i) => {
-    f.wins = wins[i];
-  });
+/** Reset a match in place and run its intro. */
+export function startMatch(match, mode) {
+  match.mode = mode;
   match.phase = 'intro';
-  match.phaseTime = 0;
-  match.timer = ROUND_SECONDS;
+  match.intro = INTRO_SECONDS;
+  match.clock = ROUND_SECONDS;
   match.hitstop = 0;
-  match.sparks = [];
   match.winner = null;
   match.winReason = null;
+  match.sparks = [];
+  match.fighters = [makeFighter(ROSTER[0], 300, 1), makeFighter(ROSTER[1], 660, -1)];
 }
 
-// One intent per fighter per step, from a keyboard (input.js) or the practice brain
-// (ai.js): { move: -1|0|1, dashPressed: -1|0|1, jumpPressed, blockHeld,
-// lightPressed, heavyPressed }. dashPressed is a double-tapped direction.
-export const IDLE_INTENT = { move: 0, dashPressed: 0, jumpPressed: false, blockHeld: false, lightPressed: false, heavyPressed: false };
+/** A blank intent: nothing held, nothing pressed. */
+export function blankIntents() {
+  const one = () => ({ left: false, right: false, guard: false, jump: false, light: false, heavy: false, dash: 0 });
+  return [one(), one()];
+}
 
-// Advance the whole match by dt seconds.
-export function stepMatch(match, intents, dt) {
-  ageSparks(match, dt);
-  if (match.phase === 'intro') {
-    match.phaseTime += dt;
-    if (match.phaseTime >= INTRO_SECONDS) {
-      match.phase = 'fight';
-      match.phaseTime = 0;
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** The point a strike reaches for: chest height on the ground, low in the air. */
+export function fistPoint(f) {
+  return {
+    x: f.x + f.facing * (BODY_HALF + (f.move ? MOVES[f.move].range : 0)),
+    y: f.y - (isAirborne(f) ? 24 : 72),
+  };
+}
+
+function holdEdges(f, it) {
+  if (it.jump) f.queued.jump = true;
+  if (it.light) f.queued.light = true;
+  if (it.heavy) f.queued.heavy = true;
+}
+
+function mergeEdges(f, it) {
+  const merged = {
+    left: it.left,
+    right: it.right,
+    guard: it.guard,
+    jump: it.jump || f.queued.jump,
+    light: it.light || f.queued.light,
+    heavy: it.heavy || f.queued.heavy,
+    dash: it.dash || 0,
+  };
+  f.queued.jump = false;
+  f.queued.light = false;
+  f.queued.heavy = false;
+  return merged;
+}
+
+function ageSparks(match, dt) {
+  for (const s of match.sparks) s.life -= dt;
+  match.sparks = match.sparks.filter((s) => s.life > 0);
+}
+
+function settleToGround(f) {
+  f.y = GROUND_Y;
+  f.vy = 0;
+  f.vx = 0;
+}
+
+/** End the round: record the winner (null for a draw) and settle everyone. */
+function endRound(match, winnerIndex, reason) {
+  match.phase = 'over';
+  match.winner = winnerIndex;
+  match.winReason = reason;
+  if (winnerIndex !== null) match.fighters[winnerIndex].wins += 1;
+  for (const f of match.fighters) {
+    settleToGround(f);
+    f.move = null;
+    if (reason === 'ko') {
+      if (f.health <= 0) f.state = 'ko';
+      else f.state = 'idle';
+    } else if (f.state !== 'ko') {
+      f.state = 'idle';
     }
+  }
+}
+
+/** Would this strike connect, judged against the fighters as they stand now? */
+function strikeConnects(att, def, move) {
+  if (def.state === 'ko') return false;
+  const dx = def.x - att.x;
+  if (dx * att.facing <= 0) return false;
+  const gap = Math.abs(dx) - 2 * BODY_HALF;
+  if (gap > move.range) return false;
+  const fist = fistPoint(att);
+  const box = bodyBox(def);
+  return fist.y >= box.top && fist.y <= box.bottom;
+}
+
+/** Is the defender's guard up against this attacker? */
+function strikeIsBlocked(att, def) {
+  return def.state === 'block' && !isAirborne(def) && def.facing * (att.x - def.x) > 0;
+}
+
+/** Land one strike: damage, stun, knockback, spark and the freeze. */
+function applyStrike(match, att, def, move, blocked) {
+  const away = Math.sign(def.x - att.x) || att.facing;
+  if (blocked) {
+    def.health -= move.chip;
+    def.state = 'blockstun';
+    def.stun = move.blockstun;
+    def.vx = away * move.push * 0.35;
+  } else {
+    def.health -= move.damage;
+    def.state = 'hitstun';
+    def.stun = move.hitstun;
+    def.vx = away * move.push;
+    if (move.launch > 0) def.vy = -move.launch;
+    def.flash = 0.12;
+  }
+  att.struck = true;
+  if (move.hitstop > match.hitstop) match.hitstop = move.hitstop;
+  const fist = fistPoint(att);
+  const box = bodyBox(def);
+  match.sparks.push({
+    x: clamp(fist.x, box.left, box.right),
+    y: clamp(fist.y, box.top, box.bottom),
+    life: 0.25,
+    max: 0.25,
+    blocked,
+  });
+}
+
+/** One fighter's step: timers, intents, the attack timeline and physics. */
+function updateFighter(match, f, foe, it, dt) {
+  f.stateTime += dt;
+  if (f.flash > 0) f.flash = Math.max(0, f.flash - dt);
+
+  // Stun runs down; when it ends a held guard goes straight back to block.
+  if (f.state === 'hitstun' || f.state === 'blockstun') {
+    f.stun -= dt;
+    f.vx *= Math.max(0, 1 - dt * 6);
+    if (Math.abs(f.vx) < 5) f.vx = 0;
+    if (f.stun <= 0) {
+      f.state = it.guard && !isAirborne(f) ? 'block' : 'idle';
+    }
+  } else if (f.state === 'attack') {
+    f.moveTime += dt;
+    const move = MOVES[f.move];
+    const total = move.startup + move.active + move.recovery;
+    if (f.moveTime >= total) {
+      f.move = null;
+      f.state = isAirborne(f) ? 'jump' : 'idle';
+    }
+  } else if (f.state === 'dash') {
+    f.dashTime -= dt;
+    f.vx = f.dashDir * DASH_SPEED;
+    if (f.dashTime <= 0) {
+      f.state = isAirborne(f) ? 'jump' : 'idle';
+      f.vx = 0;
+    }
+  }
+
+  // New actions, only from a state that allows them.
+  if (canAct(f)) {
+    if (it.light || it.heavy) {
+      const key = it.light ? 'light' : 'heavy';
+      f.state = 'attack';
+      f.move = key;
+      f.moveTime = 0;
+      f.struck = false;
+      f.stateTime = 0;
+    } else if (it.jump && !isAirborne(f)) {
+      f.vy = -JUMP_SPEED;
+      f.state = 'jump';
+      f.stateTime = 0;
+    } else if (it.dash !== 0 && !isAirborne(f)) {
+      f.state = 'dash';
+      f.dashDir = it.dash;
+      f.dashTime = DASH_SECONDS;
+      f.stateTime = 0;
+    } else if (it.guard && !isAirborne(f)) {
+      f.state = 'block';
+    } else if (f.state === 'block' && !it.guard) {
+      f.state = 'idle';
+    } else if (!isAirborne(f)) {
+      const dir = (it.right ? 1 : 0) - (it.left ? 1 : 0);
+      if (dir !== 0) {
+        f.state = 'walk';
+        f.vx = dir * WALK_SPEED;
+        f.walkPhase += dt * 10;
+      } else if (f.state === 'walk') {
+        f.state = 'idle';
+        f.vx = 0;
+      }
+    }
+    // Air drift while jumping.
+    if (isAirborne(f) && f.state === 'jump') {
+      const dir = (it.right ? 1 : 0) - (it.left ? 1 : 0);
+      if (dir !== 0) f.vx = dir * WALK_SPEED * 0.7;
+    }
+  }
+
+  if (f.state === 'idle' || f.state === 'block') f.vx = 0;
+  if (f.state === 'attack' && !isAirborne(f)) f.vx = 0;
+
+  // Physics.
+  if (isAirborne(f) || f.vy < 0) f.vy += GRAVITY * dt;
+  f.x += f.vx * dt;
+  f.y += f.vy * dt;
+  if (f.y >= GROUND_Y) {
+    f.y = GROUND_Y;
+    f.vy = 0;
+    if (f.state === 'jump') f.state = 'idle';
+  }
+  f.x = clamp(f.x, FENCE_LEFT + BODY_HALF, FENCE_RIGHT - BODY_HALF);
+
+  // Face the opponent whenever free to act.
+  if (canAct(f)) f.facing = foe.x >= f.x ? 1 : -1;
+}
+
+/** Keep grounded bodies from overlapping; a jumper may pass overhead. */
+function separateBodies(a, b) {
+  if (isAirborne(a) || isAirborne(b)) return;
+  const overlap = 2 * BODY_HALF - Math.abs(b.x - a.x);
+  if (overlap <= 0) return;
+  const push = overlap / 2;
+  const dir = b.x >= a.x ? 1 : -1;
+  a.x = clamp(a.x - dir * push, FENCE_LEFT + BODY_HALF, FENCE_RIGHT - BODY_HALF);
+  b.x = clamp(b.x + dir * push, FENCE_LEFT + BODY_HALF, FENCE_RIGHT - BODY_HALF);
+}
+
+/** Advance the match one fixed step. */
+export function stepMatch(match, intents, dt) {
+  if (match.phase === 'over') {
+    ageSparks(match, dt);
+    return;
+  }
+  if (match.phase === 'intro') {
+    match.intro -= dt;
+    ageSparks(match, dt);
+    if (match.intro <= 0) match.phase = 'fight';
     return;
   }
   if (match.phase !== 'fight') return;
 
-  // Hitstop: a strike that connected freezes both fighters for a beat. The sparks
-  // keep ageing through it, and the round clock pauses with the fighters, so a
-  // landed strike never eats round time.
+  const [a, b] = match.fighters;
+
+  // Hitstop freezes both fighters and the clock; edges wait in the queue.
   if (match.hitstop > 0) {
+    holdEdges(a, intents[0]);
+    holdEdges(b, intents[1]);
     match.hitstop -= dt;
+    ageSparks(match, dt);
     return;
   }
+  const ea = mergeEdges(a, intents[0]);
+  const eb = mergeEdges(b, intents[1]);
 
-  match.timer -= dt;
-  if (match.timer <= 0) {
-    match.timer = 0;
-    endRoundOnTime(match);
+  updateFighter(match, a, b, ea, dt);
+  updateFighter(match, b, a, eb, dt);
+  separateBodies(a, b);
+
+  // Judge both strikes against the state before either lands, then apply both,
+  // so a trade can hurt both fighters and a double knockout is a draw.
+  const hits = [];
+  for (const [att, def] of [[a, b], [b, a]]) {
+    if (att.state !== 'attack' || att.struck || !att.move) continue;
+    const move = MOVES[att.move];
+    if (att.moveTime < move.startup || att.moveTime >= move.startup + move.active) continue;
+    if (strikeConnects(att, def, move)) {
+      hits.push({ att, def, move, blocked: strikeIsBlocked(att, def) });
+    }
+  }
+  for (const h of hits) applyStrike(match, h.att, h.def, h.move, h.blocked);
+
+  // Knockouts, then the clock.
+  if (a.health <= 0 || b.health <= 0) {
+    if (a.health <= 0 && b.health <= 0) endRound(match, null, 'draw');
+    else endRound(match, a.health > 0 ? 0 : 1, 'ko');
     return;
   }
-
-  const [a, b] = match.fighters;
-  stepFighter(match, a, b, intents[0], dt);
-  stepFighter(match, b, a, intents[1], dt);
-  separateFighters(a, b);
-  // Both strikes are judged against the state before either lands, then both
-  // apply: when two active strikes overlap, the round trades instead of the
-  // first fighter checked winning every exchange by sequencing.
-  const hitAB = strikeHit(a, b);
-  const hitBA = strikeHit(b, a);
-  if (hitAB) {
-    a.attackHasHit = true;
-    applyStrike(match, a, b, hitAB.move, hitAB.hitX, hitAB.hitY);
+  match.clock -= dt;
+  if (match.clock <= 0) {
+    match.clock = 0;
+    if (a.health === b.health) endRound(match, null, 'draw');
+    else endRound(match, a.health > b.health ? 0 : 1, 'time');
   }
-  if (hitBA) {
-    b.attackHasHit = true;
-    applyStrike(match, b, a, hitBA.move, hitBA.hitX, hitBA.hitY);
-  }
-}
-
-// One fighter's half of a step: timers, its intent, gravity and the fences.
-function stepFighter(match, self, foe, intent, dt) {
-  self.stateTime += dt;
-  if (self.flashTime > 0) self.flashTime -= dt;
-
-  if (self.state === 'ko') return;
-
-  if (self.state === 'hitstun' || self.state === 'blockstun') {
-    if (self.stateTime >= self.stunDuration) {
-      // A guard held through the stun comes straight back up: without this the
-      // fighter drops to idle for a frame first, and a strike landing on that
-      // frame slips past a guard the player never let go of. That holds for
-      // hitstun as well as blockstun: on the first frame after either stun, a
-      // held guard is already up.
-      if ((self.state === 'blockstun' || self.state === 'hitstun') && intent.blockHeld && self.grounded) {
-        self.state = 'block';
-      } else {
-        self.state = self.grounded ? 'idle' : 'jump';
-      }
-      self.stateTime = 0;
-    }
-  } else if (self.state === 'dash') {
-    // A dash is committed: it runs its burst out, then hands control back.
-    if (self.stateTime >= DASH_SECONDS) {
-      self.state = 'idle';
-      self.stateTime = 0;
-      self.vx = 0;
-    }
-  } else if (self.state === 'attack') {
-    const move = self.attack;
-    if (self.stateTime >= move.startup + move.active + move.recovery) {
-      self.state = self.grounded ? 'idle' : 'jump';
-      self.attack = null;
-      self.stateTime = 0;
-    }
-  } else if (self.state === 'block') {
-    // Holding the guard: rooted until the key is released or a strike pushes it
-    // into blockstun. The guard never turns: it covers the side it was raised on.
-    self.vx = 0;
-    if (!intent.blockHeld) {
-      self.state = 'idle';
-      self.stateTime = 0;
-    }
-  } else if (fighterCanAct(self)) {
-    // Face the opponent whenever free to act; a fighter never moonwalks into a strike.
-    self.facing = foe.x >= self.x ? 1 : -1;
-    // Either strike works on the ground and in the air; a dash or a guard needs feet
-    // on the planks.
-    if (intent.lightPressed) startAttack(self, MOVES.light);
-    else if (intent.heavyPressed) startAttack(self, MOVES.heavy);
-    else if (intent.dashPressed !== 0 && self.grounded) {
-      self.state = 'dash';
-      self.stateTime = 0;
-      self.vx = intent.dashPressed * DASH_SPEED;
-    } else if (intent.blockHeld && self.grounded) {
-      self.state = 'block';
-      self.vx = 0;
-    }
-    if (self.state !== 'block' && self.state !== 'attack' && self.state !== 'dash') {
-      if (intent.jumpPressed && self.grounded) {
-        self.vy = -JUMP_VELOCITY;
-        self.grounded = false;
-        self.state = 'jump';
-        self.stateTime = 0;
-      }
-      self.vx = intent.move * WALK_SPEED;
-      if (self.grounded) self.state = intent.move !== 0 ? 'walk' : 'idle';
-    }
-  }
-
-  // Gravity and ground.
-  if (!self.grounded) {
-    self.vy += GRAVITY * dt;
-    self.y += self.vy * dt;
-    if (self.y >= ARENA.groundY) {
-      self.y = ARENA.groundY;
-      self.vy = 0;
-      self.grounded = true;
-      if (self.state === 'jump') {
-        self.state = 'idle';
-        self.stateTime = 0;
-      }
-    }
-  }
-
-  // Horizontal motion (walk, dash, knockback drift, stun slide) and the fences.
-  self.x += self.vx * dt;
-  if (self.grounded && (self.state === 'hitstun' || self.state === 'blockstun')) {
-    self.vx *= Math.pow(0.0001, dt); // knockback slide decays fast
-    if (Math.abs(self.vx) < 4) self.vx = 0;
-  }
-  if (self.x < ARENA.fenceLeft) self.x = ARENA.fenceLeft;
-  if (self.x > ARENA.fenceRight) self.x = ARENA.fenceRight;
-}
-
-function startAttack(self, move) {
-  self.state = 'attack';
-  self.stateTime = 0;
-  self.attack = move;
-  self.attackHasHit = false;
-  self.vx = 0;
-}
-
-// The two bodies may not share ground: push each half the overlap toward its own side.
-function separateFighters(a, b) {
-  const overlap = BODY_PUSH - Math.abs(b.x - a.x);
-  if (overlap <= 0) return;
-  if (a.y < ARENA.groundY - 40 || b.y < ARENA.groundY - 40) return; // one is jumping over
-  const dir = b.x >= a.x ? 1 : -1;
-  a.x -= (dir * overlap) / 2;
-  b.x += (dir * overlap) / 2;
-  a.x = Math.min(Math.max(a.x, ARENA.fenceLeft), ARENA.fenceRight);
-  b.x = Math.min(Math.max(b.x, ARENA.fenceLeft), ARENA.fenceRight);
-}
-
-// Does the striker's fist land on the defender right now? Judges only: it changes
-// nothing, so stepMatch can judge both directions before applying either (a trade
-// lands both ways instead of the first check winning).
-function strikeHit(striker, defender) {
-  if (striker.state !== 'attack' || striker.attackHasHit) return null;
-  const move = striker.attack;
-  const t = striker.stateTime;
-  if (t < move.startup || t > move.startup + move.active) return null;
-
-  // The fist's reach: from the striker's front edge toward its facing, move.range long.
-  const fistFront = striker.facing > 0
-    ? striker.x + 21 + move.range
-    : striker.x - 21 - move.range;
-  const fistBack = striker.x + striker.facing * 10;
-  const fistLeft = Math.min(fistBack, fistFront);
-  const fistRight = Math.max(fistBack, fistFront);
-  const fistY = striker.grounded
-    ? striker.y - 72 // strikes are thrown at chest height
-    // An air strike angles down at the defender's legs: a jump-in pressed on the
-    // way down lands before the striker touches the planks, instead of sailing
-    // over the defender's head during the strike's startup.
-    : striker.y - 24;
-  const box = fighterBodyBox(defender);
-  if (fistRight < box.left || fistLeft > box.right) return null;
-  if (fistY < box.top || fistY > box.bottom) return null;
-
-  // The spark bursts where the fist meets the body, not at the move's maximum
-  // reach: on a close hit the far end of the fist is past the defender.
-  const contactX = Math.min(Math.max(fistFront, box.left), box.right);
-  return { move, hitX: contactX, hitY: fistY };
-}
-
-// A strike connects: a guard turns it into chip damage and a short blockstun, a clean
-// hit takes full damage, knocks the defender back and flashes it white. Either way the
-// match freezes for the move's hitstop and a spark bursts where the fist landed.
-function applyStrike(match, striker, defender, move, hitX, hitY) {
-  const guarded = fighterIsBlocking(defender) && (striker.x - defender.x) * defender.facing > 0;
-  match.sparks.push({ x: hitX, y: hitY, age: 0, life: 0.22, blocked: guarded });
-  match.hitstop = move.hitstop;
-  if (guarded) {
-    defender.health = Math.max(0, defender.health - move.chipDamage);
-    defender.state = 'blockstun';
-    defender.stateTime = 0;
-    defender.stunDuration = move.blockstun;
-    defender.vx = striker.facing * move.knockback * 0.35;
-  } else {
-    defender.health = Math.max(0, defender.health - move.damage);
-    defender.state = 'hitstun';
-    defender.stateTime = 0;
-    defender.stunDuration = move.hitstun;
-    defender.flashTime = 0.12;
-    defender.vx = striker.facing * move.knockback;
-    if (move.id === 'heavy') {
-      defender.vy = -180; // a haymaker lifts the defender off its feet a little
-      defender.grounded = false;
-    }
-  }
-  if (defender.health <= 0) endRoundOnKO(match, striker, defender);
-}
-
-function endRoundOnKO(match, winner, loser) {
-  loser.state = 'ko';
-  loser.stateTime = 0;
-  loser.vx = 0;
-  // A haymaker can lift the loser off its feet; the fall ends on the planks,
-  // not floating where the last hit caught it.
-  loser.vy = 0;
-  loser.y = ARENA.groundY;
-  loser.grounded = true;
-  if (match.phase === 'over') {
-    // A trade that kills both ways: the second fall turns the round into a
-    // draw, and the win the first fall just recorded comes back off.
-    match.winner.wins -= 1;
-    match.winner = null;
-    return;
-  }
-  winner.wins += 1;
-  match.phase = 'over';
-  match.phaseTime = 0;
-  match.winner = winner;
-  match.winReason = 'KO';
-  settleFighters(match);
-}
-
-// The round is over and stepping stops: nobody hangs mid-air behind the banner,
-// the winner included. A KO'd loser stays down where endRoundOnKO put it.
-function settleFighters(match) {
-  for (const f of match.fighters) {
-    if (f.state === 'ko') continue;
-    f.y = ARENA.groundY;
-    f.vy = 0;
-    f.vx = 0;
-    f.grounded = true;
-  }
-}
-
-function endRoundOnTime(match) {
-  const [a, b] = match.fighters;
-  match.phase = 'over';
-  match.phaseTime = 0;
-  match.winReason = 'TIME';
-  if (a.health === b.health) {
-    match.winner = null; // a dead-even round is a draw
-  } else {
-    match.winner = a.health > b.health ? a : b;
-    match.winner.wins += 1;
-  }
-  settleFighters(match);
-}
-
-function ageSparks(match, dt) {
-  for (const spark of match.sparks) spark.age += dt;
-  match.sparks = match.sparks.filter((s) => s.age < s.life);
 }
