@@ -1,83 +1,95 @@
-// A fighter in Duel Yard: where it stands, how it moves, and what state its body is in.
-// This module holds no rendering and no rules for landing hits (combat.js owns those);
-// it only describes a fighter and the box its body occupies, so the match logic and the
-// headless tests can both use it.
+// One duelist: shape, roster and the small state questions the match asks.
+// Everything is in world pixels; y is the fighter's feet, x is their centre.
 
-// Body size in arena pixels. Both fighters share the same frame; their silhouettes
-// differ in the drawing, not in the hitbox, so a match-up stays fair.
-export const FIGHTER_HALF_WIDTH = 21;
-export const FIGHTER_HEIGHT = 104;
+export const VIEW_W = 960;
+export const VIEW_H = 540;
+export const GROUND_Y = 472;
+export const FENCE_LEFT = 46;
+export const FENCE_RIGHT = 914;
+export const GRAVITY = 2400;
+export const WALK_SPEED = 235;
+export const JUMP_SPEED = 860;
+export const DASH_SPEED = 640;
+export const DASH_SECONDS = 0.16;
+export const BODY_HALF = 21;
+export const BODY_HEIGHT = 104;
 export const MAX_HEALTH = 100;
 
-// The two duelists. Names, colours and builds are original to this game.
 export const ROSTER = [
   {
     name: 'BRAM',
-    epithet: 'the Yard Brawler',
+    tag: 'the Yard Brawler',
     body: '#c8502e',
     trim: '#f2c14e',
     skin: '#e8b08a',
+    pants: '#5d2a1e',
     build: 'stocky',
   },
   {
     name: 'VESK',
-    epithet: 'the Fence Dancer',
+    tag: 'the Fence Dancer',
     body: '#1f8a80',
     trim: '#f4f1e6',
     skin: '#c98d64',
+    pants: '#173f3a',
     build: 'tall',
   },
 ];
 
-// One fighter's live state. x is the centre of the body, y is the feet (the ground line
-// when standing). state is one of: idle, walk, jump, dash, attack, block, blockstun,
-// hitstun, ko.
-// attack is the move in flight (a MOVE from combat.js) while state is 'attack', else null.
-// A jump is an attacking state too: either strike can be thrown in the air, and an air
-// strike that runs out while the fighter is still up leaves it in 'jump', not on the ground.
-export function createFighter(rosterEntry, x, facing) {
+/** A fresh fighter standing on the ground, facing the given way. */
+export function makeFighter(entry, x, facing) {
   return {
-    name: rosterEntry.name,
-    epithet: rosterEntry.epithet,
-    palette: rosterEntry,
+    entry,
     x,
-    y: 0,
+    y: GROUND_Y,
     vx: 0,
     vy: 0,
-    facing, // 1 faces right, -1 faces left
-    grounded: true,
+    facing,
     health: MAX_HEALTH,
-    maxHealth: MAX_HEALTH,
+    ghost: MAX_HEALTH,
     state: 'idle',
-    stateTime: 0, // seconds spent in the current state
-    attack: null,
-    attackHasHit: false,
-    flashTime: 0, // seconds left of the white hit flash
+    stateTime: 0,
+    move: null,
+    moveTime: 0,
+    struck: false,
+    stun: 0,
+    flash: 0,
     wins: 0,
+    walkPhase: 0,
+    dashTime: 0,
+    dashDir: 0,
+    // Edges that arrived while the action was frozen; the match fires them
+    // on the first step that is not frozen.
+    queued: { jump: false, light: false, heavy: false },
   };
 }
 
-// The body's box in arena coordinates, used for strike overlap and for keeping the two
-// fighters from standing inside each other.
-export function fighterBodyBox(fighter) {
+/** The fighter's body in world coordinates. */
+export function bodyBox(f) {
   return {
-    left: fighter.x - FIGHTER_HALF_WIDTH,
-    right: fighter.x + FIGHTER_HALF_WIDTH,
-    top: fighter.y - FIGHTER_HEIGHT,
-    bottom: fighter.y,
+    left: f.x - BODY_HALF,
+    right: f.x + BODY_HALF,
+    top: f.y - BODY_HEIGHT,
+    bottom: f.y,
   };
 }
 
-// Is this fighter free to act on an intent (move, jump, block, start an attack)?
-// Idle, walking and jumping all count: a fighter in the air can still throw a strike.
-export function fighterCanAct(fighter) {
-  return fighter.state === 'idle' || fighter.state === 'walk' || fighter.state === 'jump';
+/** True while the fighter's feet have left the ground. */
+export function isAirborne(f) {
+  return f.y < GROUND_Y - 0.001;
 }
 
-// Is this fighter holding a guard that can turn a strike into chip damage?
-// A guard only counts on the ground, facing the striker (checked by the caller).
-// Blockstun counts too: a second strike landing while the guard is still reeling
-// is guarded as well, it just adds more blockstun.
-export function fighterIsBlocking(fighter) {
-  return (fighter.state === 'block' || fighter.state === 'blockstun') && fighter.grounded;
+/** States in which the fighter may take a new action. */
+export function canAct(f) {
+  return f.state === 'idle' || f.state === 'walk' || f.state === 'jump' || f.state === 'block';
+}
+
+/** True while the fighter is holding a guard. */
+export function isBlocking(f) {
+  return f.state === 'block';
+}
+
+/** States that lock the fighter out of new actions. */
+export function isBusy(f) {
+  return f.state === 'attack' || f.state === 'dash' || f.state === 'hitstun' || f.state === 'blockstun' || f.state === 'ko';
 }
