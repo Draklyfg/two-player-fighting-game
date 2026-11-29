@@ -1,22 +1,17 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Duel Yard — Two-Player Fighting</title>
-<link rel="stylesheet" href="style.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="./style.css">
 </head>
 <body>
-<main id="stage">
-  <canvas id="game" width="960" height="540"></canvas>
-  <p id="hints">
-    Player 1 — A/D move · double-tap dash · W jump · S block · F snap punch · G haymaker · strike in the air for a jump-in
-    &nbsp;|&nbsp;
-    Player 2 — ←/→ move · double-tap dash · ↑ jump · ↓ block · K snap punch · L haymaker · strike in the air for a jump-in
-    &nbsp;|&nbsp;
-    1 practice · 2 versus · Enter rematch
-  </p>
+<main>
+<h1>Duel Yard</h1>
+<canvas id="game" width="960" height="540"></canvas>
+<p class="hint">Player 1: A/D move · W jump · S block · F snap punch · G haymaker — Player 2: arrows move / jump / block · K snap punch · L haymaker — double-tap a direction to dash — 1 practice · 2 versus · Enter rematch</p>
 </main>
-<script type="module" src="src/main.js"></script>
+<script type="module" src="./src/main.js"></script>
 </body>
 </html>
